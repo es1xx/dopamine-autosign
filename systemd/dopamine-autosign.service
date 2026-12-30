@@ -1,0 +1,9 @@
+[Unit]
+Description=Auto-refresh sideloaded Dopamine 3.x IPA on iPhone
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/dopamine-autosign daemon-run
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

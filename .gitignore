@@ -1,0 +1,5 @@
+*.ipa
+*.tipa
+*.tmp
+*.log
+config.env

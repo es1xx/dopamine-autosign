@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dopamine-autosign — Автопідпис та автооновлення Dopamine 3.x (і будь-яких IPA)
+# на iPhone з безкоштовним Apple ID на CachyOS / Arch Linux.
+
+APP_NAME="dopamine-autosign"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/${APP_NAME}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_NAME}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${APP_NAME}"
+CONFIG_FILE="${CONFIG_DIR}/config.env"
+SPLICE_BIN="${SPLICE_BIN:-$HOME/.local/bin/splice}"
+DOPAMINE_REPO="opa334/Dopamine"
+DEFAULT_THRESHOLD_HOURS=72
+
+mkdir -p "$DATA_DIR" "$STATE_DIR" "$CONFIG_DIR"
+
+# Load optional user overrides
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+THRESHOLD_HOURS="${THRESHOLD_HOURS:-$DEFAULT_THRESHOLD_HOURS}"
+
+# Colors (disabled when piped or NO_COLOR set)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET='\033[0m'
+  C_BOLD='\033[1m'
+  C_GREEN='\033[0;32m'
+  C_YELLOW='\033[0;33m'
+  C_RED='\033[0;31m'
+  C_CYAN='\033[0;36m'
+else
+  C_RESET='' C_BOLD='' C_GREEN='' C_YELLOW='' C_RED='' C_CYAN=''
+fi
+
+info()  { printf "${C_CYAN}[i]${C_RESET} %s\n" "$*"; }
+ok()    { printf "${C_GREEN}[✓]${C_RESET} %s\n" "$*"; }
+warn()  { printf "${C_YELLOW}[!]${C_RESET} %s\n" "$*" >&2; }
+err()   { printf "${C_RED}[✗]${C_RESET} %s\n" "$*" >&2; }
+
+notify() {
+  local urgency="${1:-normal}"
+  local title="${2:-Dopamine AutoSign}"
+  local body="${3:-}"
+  if command -v notify-send >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    notify-send -u "$urgency" -a "$APP_NAME" "$title" "$body" 2>/dev/null || true
+  fi
+}
+
+require_splice() {
+  if [[ ! -x "$SPLICE_BIN" ]]; then
+    if command -v splice >/dev/null 2>&1; then
+      SPLICE_BIN="$(command -v splice)"
+    else
+      err "Не знайдено бінарник splice (${SPLICE_BIN}). Перевстанови через install.sh."
+      exit 1
+    fi
+  fi
+}
+
+check_usbmuxd() {
+  if ! pgrep -x usbmuxd >/dev/null 2>&1; then
+    warn "usbmuxd не запущений. Якщо iPhone підключений по USB, запусти: sudo systemctl start usbmuxd"
+  fi
+}
+
+get_connected_udid() {
+  if command -v idevice_id >/dev/null 2>&1; then
+    idevice_id -l 2>/dev/null | head -n 1 || true
+  fi
+}
+
+wait_for_device() {
+  info "Підключи iPhone 8 кабелем USB до ноутбука та розблокуй екран..."
+  local udid=""
+  local tries=0
+  while [[ -z "$udid" ]]; do
+    udid="$(get_connected_udid)"
+    if [[ -n "$udid" ]]; then
+      break
+    fi
+    tries=$((tries + 1))
+    if [[ "$tries" -eq 1 ]]; then
+      warn "Очікую на iPhone по USB (натисни Ctrl+C для скасування)..."
+    fi
+    sleep 2
+  done
+  ok "Знайдено пристрій: ${udid}"
+
+  if command -v idevicepair >/dev/null 2>&1; then
+    if ! idevicepair validate -u "$udid" >/dev/null 2>&1; then
+      info "Потрібно створити пару (Trust). Натисни «Довіряти» на екрані iPhone і введи код-пароль..."
+      until idevicepair pair -u "$udid" >/dev/null 2>&1; do
+        sleep 2
+      done
+    fi
+    ok "Пристрій успішно спарено (Trust підтверджено)."
+  fi
+}
+
+fetch_latest_dopamine() {
+  local force_download="${1:-false}"
+  local ipa_path="${DATA_DIR}/Dopamine.ipa"
+  local ver_file="${DATA_DIR}/dopamine.version"
+
+  info "Перевіряю останній реліз ${DOPAMINE_REPO} на GitHub..."
+  local redirect_url tag dl_url current_ver=""
+  redirect_url="$(curl -fsSI "https://github.com/${DOPAMINE_REPO}/releases/latest" \
+    | awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2; exit }')"
+  tag="${redirect_url##*/}"
+
+  if [[ -n "$tag" && "$tag" != "latest" ]]; then
+    dl_url="https://github.com/${DOPAMINE_REPO}/releases/download/${tag}/Dopamine.ipa"
+  else
+    tag="latest"
+    dl_url="https://github.com/${DOPAMINE_REPO}/releases/latest/download/Dopamine.ipa"
+  fi
+
+  if [[ -f "$ver_file" ]]; then
+    current_ver="$(cat "$ver_file")"
+  fi
+
+  if [[ "$force_download" != "true" && -f "$ipa_path" && "$current_ver" == "$tag" && "$tag" != "latest" ]]; then
+    ok "Уже завантажена найновіша версія Dopamine ${tag} (${ipa_path})."
+  else
+    info "Завантажую Dopamine ${tag}..."
+    local tmp_ipa="${ipa_path}.tmp"
+    curl -fL --progress-bar -o "$tmp_ipa" "$dl_url"
+    mv "$tmp_ipa" "$ipa_path"
+    printf '%s\n' "$tag" > "$ver_file"
+    ok "Завантажено Dopamine ${tag} -> ${ipa_path}"
+  fi
+}
+
+enable_timer() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+    systemctl --user enable --now "${APP_NAME}.timer"
+    ok "Таймер автоперепідпису (${APP_NAME}.timer) активовано (кожні 4 години + при старті системи)."
+  else
+    warn "systemd не знайдено — автотаймер потрібно налаштувати вручну."
+  fi
+}
+
+cmd_setup() {
+  require_splice
+  printf "\n${C_BOLD}=== Налаштування Dopamine 3.x AutoSign (CachyOS / Arch) ===${C_RESET}\n\n"
+  check_usbmuxd
+  wait_for_device
+
+  printf "\n"
+  info "Крок 1/4: Авторизація у безкоштовному Apple ID (дані йдуть напряму в Apple через splice)."
+  warn "Використовуй звичайний пароль Apple ID (не app-specific). При першому вході прийде код 2FA."
+  "$SPLICE_BIN" login -i
+
+  printf "\n"
+  info "Крок 2/4: Завантаження останнього Dopamine.ipa..."
+  fetch_latest_dopamine "false"
+
+  printf "\n"
+  info "Крок 3/4: Підпис та встановлення Dopamine на iPhone..."
+  "$SPLICE_BIN" install "${DATA_DIR}/Dopamine.ipa"
+  ok "Dopamine успішно підписано та встановлено на iPhone!"
+
+  printf "\n"
+  info "Крок 4/4: Увімкнення фонового автоперепідпису..."
+  enable_timer
+
+  printf "\n${C_GREEN}${C_BOLD}=== ГОТОВО! Що зробити 1 раз на iPhone 8 (iOS 16.7.16): ===${C_RESET}\n"
+  printf "  1. ${C_BOLD}Налаштування -> Загальні -> VPN і керування пристроєм${C_RESET} -> вибери свій Apple ID -> ${C_BOLD}Довіряти${C_RESET}.\n"
+  printf "  2. ${C_BOLD}Налаштування -> Приватність і безпека -> Режим розробника${C_RESET} -> увімкни та перезавантаж телефон.\n"
+  printf "  3. Якщо раніше стояв palera1n — спершу чисто прибери його (${C_CYAN}palera1n --force-revert${C_RESET}), і лише потім тисни Jailbreak у Dopamine.\n"
+  printf "  4. Раз на 4-6 днів просто підключай iPhone кабелем до ноута (або тримай в одній Wi-Fi мережі, якщо увімкнена Wi-Fi синхронізація) —\n"
+  printf "     таймер сам перепідпише Dopamine до того, як закінчаться 7 днів!\n"
+  printf "\nПорада: щоб перепідпис стартував миттєво при підключенні кабелю USB, виконай:\n"
+  printf "  ${C_CYAN}dopamine-autosign enable-usb-hook${C_RESET}\n\n"
+}
+
+cmd_install() {
+  require_splice
+  local target_ipa="${1:-}"
+  if [[ -z "$target_ipa" ]]; then
+    fetch_latest_dopamine "false"
+    target_ipa="${DATA_DIR}/Dopamine.ipa"
+  elif [[ ! -f "$target_ipa" ]]; then
+    err "Файл не знайдено: ${target_ipa}"
+    exit 1
+  fi
+
+  info "Підписую та встановлюю ${target_ipa}..."
+  "$SPLICE_BIN" install "$target_ipa"
+  ok "Готово! Додаток встановлено та додано до автооновлення."
+}
+
+cmd_update() {
+  require_splice
+  fetch_latest_dopamine "true"
+  info "Встановлюю оновлений Dopamine на iPhone..."
+  "$SPLICE_BIN" install "${DATA_DIR}/Dopamine.ipa"
+  ok "Dopamine оновлено!"
+}
+
+cmd_refresh() {
+  require_splice
+  local force_flag=()
+  local wifi_flag=()
+  local threshold="$THRESHOLD_HOURS"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force|-f) force_flag+=(--force) ;;
+      --wifi) wifi_flag+=(--wifi) ;;
+      --threshold)
+        shift
+        threshold="${1:-$THRESHOLD_HOURS}"
+        ;;
+      *)
+        err "Невідомий аргумент: $1"
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  info "Запускаю перепідпис додатків (поріг: ${threshold} год)..."
+  if "$SPLICE_BIN" refresh --all --threshold "$threshold" "${force_flag[@]}" "${wifi_flag[@]}"; then
+    ok "Перепідпис успішно завершено!"
+    notify normal "Dopamine AutoSign" "Підпис додатків успішно оновлено на наступні 7 днів."
+  else
+    err "Помилка під час перепідпису. Перевір, чи розблокований iPhone і чи працює інтернет."
+    notify critical "Dopamine AutoSign" "Не вдалося перепідписати додатки. Перевір логи: dopamine-autosign logs"
+    exit 1
+  fi
+}
+
+cmd_daemon_run() {
+  require_splice
+  local log_file="${STATE_DIR}/refresh.log"
+  local ts
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+
+  {
+    echo "[$ts] Starting scheduled refresh pass (threshold=${THRESHOLD_HOURS}h)..."
+    if "$SPLICE_BIN" daemon --once --threshold "$THRESHOLD_HOURS"; then
+      echo "[$ts] Refresh pass completed."
+    else
+      local rc=$?
+      echo "[$ts] Refresh pass exited with code ${rc}."
+      # If no device is connected, do not spam critical alerts; splice handles notifications itself.
+      exit "$rc"
+    fi
+  } 2>&1 | tee -a "$log_file"
+}
+
+cmd_status() {
+  require_splice
+  printf "${C_BOLD}=== Статус Dopamine AutoSign ===${C_RESET}\n\n"
+
+  local ver="не завантажено"
+  [[ -f "${DATA_DIR}/dopamine.version" ]] && ver="$(cat "${DATA_DIR}/dopamine.version")"
+  printf "Локальний Dopamine.ipa: %s\n" "$ver"
+  printf "Поріг автоперепідпису:  за %s год до закінчення 7 днів\n\n" "$THRESHOLD_HOURS"
+
+  info "Підключені iOS-пристрої (USB):"
+  local udid
+  udid="$(get_connected_udid)"
+  if [[ -n "$udid" ]]; then
+    local name ios_ver
+    name="$(ideviceinfo -u "$udid" -k DeviceName 2>/dev/null || echo "iPhone")"
+    ios_ver="$(ideviceinfo -u "$udid" -k ProductVersion 2>/dev/null || echo "?")"
+    ok "${name} (iOS ${ios_ver}) — UDID: ${udid}"
+  else
+    warn "По USB пристрій зараз не підключений (якщо увімкнений Wi-Fi sync, splice все одно побачить його по мережі)."
+  fi
+
+  printf "\n"
+  info "Встановлені додатки та залишок підпису:"
+  "$SPLICE_BIN" list || true
+
+  printf "\n"
+  info "Статус systemd-таймера:"
+  systemctl --user status "${APP_NAME}.timer" --no-pager 2>/dev/null || warn "Таймер ще не активовано. Запусти: dopamine-autosign setup"
+}
+
+cmd_login() {
+  require_splice
+  info "Повторна авторизація в Apple ID..."
+  "$SPLICE_BIN" login -i --force
+  ok "Авторизацію оновлено."
+}
+
+cmd_anisette() {
+  require_splice
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    printf "Використання:\n"
+    printf "  dopamine-autosign anisette https://new.ani.sidestore.io   # віддалений Anisette (рекомендовано, якщо локальний не працює)\n"
+    printf "  dopamine-autosign anisette local                          # повернутись на локальну емуляцію\n"
+    exit 1
+  fi
+
+  if [[ "$target" == "local" ]]; then
+    "$SPLICE_BIN" --anisette-server "" version >/dev/null
+    ok "Повернуто локальну емуляцію Anisette."
+  else
+    "$SPLICE_BIN" --anisette-server "$target" version >/dev/null
+    ok "Збережено віддалений Anisette-сервер: ${target}"
+  fi
+}
+
+cmd_enable_usb_hook() {
+  local rule_file="/etc/udev/rules.d/99-dopamine-autosign.rules"
+  local user_name
+  user_name="$(id -un)"
+
+  info "Встановлюю udev-правило, щоб при підключенні iPhone по USB автоматично запускався перепідпис..."
+  local rule_content
+  rule_content="ACTION==\"add\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"05ac\", ATTR{idProduct}==\"12a8\", RUN+=\"/usr/bin/systemd-run --no-block --machine=${user_name}@.host --user --timer-property=AccuracySec=1s --on-active=8s /usr/bin/systemctl --user start ${APP_NAME}.service\""
+
+  printf '%s\n' "$rule_content" | sudo tee "$rule_file" >/dev/null
+  sudo udevadm control --reload-rules
+  ok "USB-тригер увімкнено (${rule_file})!"
+  info "Тепер щоразу, коли підключиш розблокований iPhone кабелем — через 8 секунд скрипт сам перевірить і перепідпише Dopamine (якщо лишилось < ${THRESHOLD_HOURS} год)."
+}
+
+cmd_logs() {
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl --user -u "${APP_NAME}.service" -n 60 --no-pager || true
+  fi
+  if [[ -f "${STATE_DIR}/refresh.log" ]]; then
+    printf "\n--- %s/refresh.log ---\n" "$STATE_DIR"
+    tail -n 30 "${STATE_DIR}/refresh.log"
+  fi
+}
+
+cmd_uninstall() {
+  warn "Видаляю dopamine-autosign..."
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now "${APP_NAME}.timer" 2>/dev/null || true
+    systemctl --user stop "${APP_NAME}.service" 2>/dev/null || true
+    rm -f "$HOME/.config/systemd/user/${APP_NAME}.timer" "$HOME/.config/systemd/user/${APP_NAME}.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  if [[ -f "/etc/udev/rules.d/99-dopamine-autosign.rules" ]]; then
+    sudo rm -f "/etc/udev/rules.d/99-dopamine-autosign.rules"
+    sudo udevadm control --reload-rules 2>/dev/null || true
+  fi
+  rm -rf "$DATA_DIR" "$STATE_DIR" "$CONFIG_DIR"
+  rm -f "$HOME/.local/bin/${APP_NAME}"
+  ok "dopamine-autosign видалено (бінарник ~/.local/bin/splice залишено; можеш видалити його вручну при потребі)."
+}
+
+usage() {
+  cat <<EOF
+${C_BOLD}dopamine-autosign${C_RESET} — автопідпис Dopamine 3.x (та інших IPA) з безкоштовним Apple ID на CachyOS / Arch Linux.
+
+Використання:
+  dopamine-autosign setup                     Повне перше налаштування (Apple ID + Dopamine 3.x + автотаймер)
+  dopamine-autosign install [file.ipa]        Встановити останній Dopamine.ipa (або свій .ipa)
+  dopamine-autosign refresh [--force] [--wifi] Перепідписати додатки вручну прямо зараз
+  dopamine-autosign update                    Оновити Dopamine.ipa до найновішої версії з GitHub
+  dopamine-autosign status                    Показати пристрій, залишок днів підпису і статус таймера
+  dopamine-autosign enable-usb-hook           Увімкнути автоперепідпис миттєво при підключенні iPhone по USB
+  dopamine-autosign anisette <URL|local>      Змінити Anisette-сервер (напр. https://new.ani.sidestore.io)
+  dopamine-autosign login                     Перелогінитись у Apple ID
+  dopamine-autosign logs                      Переглянути логи автоперепідпису
+  dopamine-autosign uninstall                 Повністю видалити сервіс і файли
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    setup)           cmd_setup "$@" ;;
+    install)         cmd_install "$@" ;;
+    update)          cmd_update "$@" ;;
+    refresh)         cmd_refresh "$@" ;;
+    daemon-run)      cmd_daemon_run "$@" ;;
+    status)          cmd_status "$@" ;;
+    login)           cmd_login "$@" ;;
+    anisette)        cmd_anisette "$@" ;;
+    enable-usb-hook) cmd_enable_usb_hook "$@" ;;
+    logs)            cmd_logs "$@" ;;
+    uninstall)       cmd_uninstall "$@" ;;
+    -h|--help|help)  usage ;;
+    *)
+      err "Невідома команда: ${cmd}"
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
